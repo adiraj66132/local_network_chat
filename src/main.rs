@@ -239,5 +239,18 @@ mod tests {
         assert!(trust_decision(&db, &s, &peer_id, false).unwrap());
         assert!(!trust_decision(&db, &s, "other_id", false).unwrap());
     }
+
+    #[test]
+    fn clear_history_wipes_messages_keeps_identity() {
+        let db = temp_db();
+        let id = crypto::ensure_identity(&db).unwrap();
+        engine::send_message(&db, &id, "one").unwrap();
+        engine::send_message(&db, &id, "two").unwrap();
+        assert_eq!(engine::replay(&db).unwrap().len(), 2);
+        engine::clear_history(&db).unwrap();
+        assert_eq!(engine::replay(&db).unwrap().len(), 0);
+        // identity keys preserved across clear
+        assert!(crypto::ensure_identity(&db).is_ok());
+    }
 }
 

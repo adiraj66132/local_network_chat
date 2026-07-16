@@ -67,7 +67,7 @@ pub fn trust_decision(
     if known {
         return Ok(true);
     }
-    let join = state.join_target.lock().unwrap().clone();
+    let join = state.join_target.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some((target_id, _)) = join {
         if target_id == peer_id {
             return Ok(true);
@@ -123,7 +123,7 @@ where
     // Without this an attacker could present a victim's device_id with their
     // own pubkey and get trusted under the victim's identity.
     if !id_matches_key(&their.device_id, peer_pub.as_bytes()) {
-        state.db.lock().unwrap().log_connection(
+        state.db.lock().unwrap_or_else(|e| e.into_inner()).log_connection(
             Some(&their.device_id),
             "rejected: device_id does not match public key",
             crate::types::now(),
@@ -133,11 +133,11 @@ where
 
     let actual_id = their.device_id.clone();
     let trust = {
-        let db = state.db.lock().unwrap();
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
         trust_decision(&db, &state, &actual_id, inbound)?
     };
     if !trust {
-        state.db.lock().unwrap().log_connection(
+        state.db.lock().unwrap_or_else(|e| e.into_inner()).log_connection(
             Some(&their.device_id),
             "rejected: untrusted",
             crate::types::now(),
@@ -160,7 +160,7 @@ where
         .iter()
         .any(|p| p == &their.device_id)
     {
-        let mut ep = state.endpoints.lock().unwrap();
+        let mut ep = state.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         match peer_addr.parse::<std::net::IpAddr>() {
             Ok(ip) => {
                 ep.insert(their.device_id.clone(), (ip, their.listen_port));
@@ -168,7 +168,7 @@ where
             Err(_) => {
                 // Never silently fall back to 0.0.0.0 — that would make
                 // background_sync dial an invalid address. Skip + log instead.
-                let _ = state.db.lock().unwrap().log_connection(
+                let _ = state.db.lock().unwrap_or_else(|e| e.into_inner()).log_connection(
                     Some(&their.device_id),
                     "endpoint not recorded: unparseable peer address",
                     crate::types::now(),
@@ -179,7 +179,7 @@ where
 
     // Persist trust (first time only).
     {
-        let db = state.db.lock().unwrap();
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
         let known: bool = db
             .conn
             .query_row("SELECT 1 FROM peers WHERE device_id = ?1", [their.device_id.as_str()], |_| Ok(true))
@@ -239,7 +239,7 @@ pub async fn discovery(state: Arc<AppState>) -> anyhow::Result<()> {
                 if let Ok((n, from)) = res {
                     if let Ok(b) = bincode::deserialize::<DiscoveryBeacon>(&buf[..n]) {
                         if b.device_id != state.id.device_id {
-                            let mut ep = state.endpoints.lock().unwrap();
+                            let mut ep = state.endpoints.lock().unwrap_or_else(|e| e.into_inner());
                             ep.insert(b.device_id, (from.ip(), b.listen_port));
                         }
                     }
@@ -257,23 +257,28 @@ pub async fn discovery(state: Arc<AppState>) -> anyhow::Result<()> {
 pub async fn background_sync(state: Arc<AppState>) -> anyhow::Result<()> {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        // Collect targets under a short-lived lock, then release before any
+        // network/await work. Holding state.db across an await starves the UI
+        // thread (which locks it every frame) and causes input lag.
         let targets: Vec<(DeviceId, String)> = {
-            let db = state.db.lock().unwrap();
-            let mut v = Vec::new();
-            for p in db.peers().unwrap_or_default() {
-                if let Some((ip, port)) = state.endpoints.lock().unwrap().get(&p).cloned() {
-                    v.push((p, format!("{ip}:{port}")));
-                }
-            }
+            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            let peer_ids: Vec<String> = db.peers().unwrap_or_default();
+            let endpoints = state.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let mut v: Vec<(DeviceId, String)> = peer_ids
+                .into_iter()
+                .filter_map(|p| {
+                    endpoints.get(&p).map(|(ip, port)| (p, format!("{ip}:{port}")))
+                })
+                .collect();
             // also try join target if not yet trusted
-            let jt = state.join_target.lock().unwrap().clone();
+            let jt = state.join_target.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some((id, _)) = jt {
                 let trusted: bool = db
                     .conn
                     .query_row("SELECT 1 FROM peers WHERE device_id=?1", [id.as_str()], |_| Ok(true))
                     .unwrap_or(false);
                 if !trusted {
-                    if let Some((ip, port)) = state.endpoints.lock().unwrap().get(&id).cloned() {
+                    if let Some((ip, port)) = endpoints.get(&id).cloned() {
                         v.push((id, format!("{ip}:{port}")));
                     }
                 }
@@ -281,15 +286,15 @@ pub async fn background_sync(state: Arc<AppState>) -> anyhow::Result<()> {
             v
         };
         for (peer, addr) in targets {
-            let already = state.active.lock().unwrap().contains(&peer);
+            let already = state.active.lock().unwrap_or_else(|e| e.into_inner()).contains(&peer);
             if already {
                 continue;
             }
-            state.active.lock().unwrap().insert(peer.clone());
+            state.active.lock().unwrap_or_else(|e| e.into_inner()).insert(peer.clone());
             let st = state.clone();
             tokio::spawn(async move {
                 let _ = connect_to(st.clone(), addr).await;
-                st.active.lock().unwrap().remove(&peer);
+                st.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&peer);
             });
         }
     }

@@ -22,7 +22,7 @@ where
     W: AsyncWriteExt + Unpin,
 {
     let my_ids: Vec<EventId> = {
-        let db = state.db.lock().unwrap();
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
         db.all_event_ids()?
     };
 
@@ -45,41 +45,48 @@ where
         my_ids.iter().filter(|x| !pset.contains(x)).cloned().collect()
     };
     let events = {
-        let db = state.db.lock().unwrap();
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
         db.events_missing(&to_send)?
     };
     send_enc(w, key, &Wire::Events { events: events.clone() }).await?;
 
-    // 3. receive the peer's events, apply them, ack the new ones
+    // 3. receive the peer's events, apply them, ack the new ones.
+    // IMPORTANT: never hold state.db across an await — the UI thread locks the
+    // same mutex every frame, so holding it during network I/O would freeze
+    // input (the "type twice to send" / delay bug). Lock per-event, drop between.
     let incoming: Wire = recv_enc(r, key).await?;
-    let ack_ids = match incoming {
-        Wire::Events { events } => {
-            let db = state.db.lock().unwrap();
-            let mut ack = Vec::new();
-            for ev in &events {
+    let mut ack_ids: Vec<EventId> = Vec::new();
+    if let Wire::Events { events } = incoming {
+        for ev in &events {
+            {
+                let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
                 if engine::apply_remote(&db, ev)? {
-                    ack.push(ev.event_id.clone());
+                    ack_ids.push(ev.event_id.clone());
                 }
                 if let EventType::MessageCreated { message_id, .. } = &ev.event {
                     if ev.author_id == state.id.device_id {
                         engine::mark_acknowledged(&db, message_id, peer_id)?;
                     }
                 }
-            }
-            ack
+            } // db guard dropped here, before the network send below
         }
-        _ => anyhow::bail!("expected Events"),
-    };
+    } else {
+        anyhow::bail!("expected Events");
+    }
     send_enc(w, key, &Wire::Ack { event_ids: ack_ids }).await?;
 
-    // 4. receive ack for the events we sent
+    // 4. receive ack for the events we sent (lock per lookup, drop immediately)
     let ack: Wire = recv_enc(r, key).await?;
     if let Wire::Ack { event_ids } = ack {
-        let db = state.db.lock().unwrap();
         for id in &event_ids {
-            if let Some(ev) = load_event(&db, id)? {
+            let ev = {
+                let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                load_event(&db, id)?
+            };
+            if let Some(ev) = ev {
                 if let EventType::MessageCreated { message_id, .. } = &ev.event {
                     if ev.author_id == state.id.device_id {
+                        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
                         engine::mark_acknowledged(&db, message_id, peer_id)?;
                     }
                 }

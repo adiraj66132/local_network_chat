@@ -156,4 +156,13 @@ impl AppDb {
         )?;
         Ok(())
     }
+
+    /// Wipe all message history (events + pending deliveries). Peer trust and
+    /// identity are preserved — only the conversation log is cleared.
+    pub fn clear_history(&self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(
+            "DELETE FROM events; DELETE FROM pending_deliveries;",
+        )?;
+        Ok(())
+    }
 }

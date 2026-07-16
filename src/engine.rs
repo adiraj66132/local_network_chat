@@ -258,3 +258,10 @@ pub fn mark_acknowledged(db: &AppDb, message_id: &str, peer_id: &str) -> anyhow:
     db.upsert_delivery(message_id, peer_id, DeliveryState::Acknowledged.as_str(), now())?;
     Ok(())
 }
+
+/// Wipe the conversation history (events + pending deliveries). Peer trust and
+/// identity keys are untouched — only the message log is cleared.
+pub fn clear_history(db: &AppDb) -> anyhow::Result<()> {
+    db.clear_history()?;
+    Ok(())
+}

@@ -86,7 +86,7 @@ fn fmt_date(ts: i64) -> String {
 }
 
 fn load(state: &AppState) -> (Vec<MessageView>, Vec<(String, String, String)>, Vec<String>) {
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let msgs = engine::replay(&db).unwrap_or_default();
     let pend = engine::pending_summary(&db).unwrap_or_default();
     let peers = engine::trusted_peers(&db).unwrap_or_default();
@@ -102,52 +102,154 @@ fn event_loop(
     // legend lives in its own bar so it's never cleared.
     let mut status = String::new();
     let mut scroll: u16 = 0;
+    // Toggle to reveal the chat code on demand (Ctrl-N). For security the code
+    // is HIDDEN by default — even before a peer joins — and only shown when you
+    // explicitly press Ctrl-N. This prevents shoulder-surfing / accidental leak.
+    let mut show_code = false;
+    // When set, only messages created at/after this timestamp are rendered;
+    // older history is hidden (keeps the screen clean while you talk to
+    // someone new, but still shows incoming/outgoing messages live).
+    // Ctrl-H toggles this. None = show full history.
+    let mut hide_before: Option<u64> = None;
     let me = state.id.device_id.clone();
+    // Tracks the "category" of what we last drew so we can force a full clear
+    // when it changes (toggle hide, or first new message appearing). Without
+    // this, ratatui only diffs changed cells and stale glyphs from the previous
+    // view linger for one frame — the visible "delay" on the first transition.
+    let mut prev_sig: Option<(bool, bool)> = None;
 
-    loop {
+    'outer: loop {
         let (msgs, pend, peers) = load(state);
-        let code = if peers.is_empty() {
+        let code = if show_code {
             Some(crate::crypto::chat_code(&state.id))
         } else {
             None
         };
-        draw(term, &msgs, &pend, &peers, &input, &me, &status, code.as_deref(), &mut scroll)?;
+        // View signature: (hide active?, shown set empty?). Clear when it flips
+        // so the next draw repaints from a blank slate (no leftover cells).
+        let shown_empty = match hide_before {
+            Some(t) => !msgs.iter().any(|m| m.created_at as u64 >= t),
+            None => msgs.is_empty(),
+        };
+        let sig = (hide_before.is_some(), shown_empty);
+        if prev_sig != Some(sig) {
+            term.clear()?;
+            prev_sig = Some(sig);
+        }
+        draw(term, &msgs, &pend, &peers, &input, &me, &status, code.as_deref(), &mut scroll, hide_before)?;
 
-        if event::poll(Duration::from_millis(200))? {
-            if let Event::Key(key) = event::read()? {
-                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                    break;
-                }
-                match key.code {
-                    KeyCode::Char(c) => input.push(c),
-                    KeyCode::Backspace => {
-                        input.pop();
+        // Drain ALL pending input events this frame (don't handle just one and
+        // wait another 30ms for the rest — that defers keystrokes and makes
+        // Enter feel like it needs a second press). poll(ZERO) so we only act
+        // on what's already buffered, then fall through to the next draw.
+        while event::poll(Duration::from_millis(0))? {
+            match event::read()? {
+                Event::Key(key) => {
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c')
+                    {
+                        break 'outer;
                     }
-                    KeyCode::Up => {
-                        scroll = scroll.saturating_add(1);
-                    }
-                    KeyCode::Down => {
-                        scroll = scroll.saturating_sub(1);
-                    }
-                    KeyCode::Enter => {
-                        if let Some(err) = handle_input(&me, state, &input) {
-                            status = err;
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n')
+                    {
+                        // Ctrl-N: toggle showing the chat code on demand.
+                        // `continue` so the keypress is consumed and never
+                        // inserted into the input buffer.
+                        show_code = !show_code;
+                        if show_code {
+                            status = "code revealed (Ctrl-N to hide)".into();
                         } else {
                             status = String::new();
                         }
-                        input.clear();
+                        continue;
                     }
-                    KeyCode::Esc => break,
-                    _ => {}
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('h')
+                    {
+                        // Ctrl-H: toggle "hide old messages". When enabled, only
+                        // messages from now onward are shown (history hidden but
+                        // live messages still appear). `continue` consumes the key.
+                        hide_before = match hide_before {
+                            None => Some(now_secs().max(0) as u64),
+                            Some(_) => None,
+                        };
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l')
+                    {
+                        // Ctrl-L: wipe the conversation history (destructive).
+                        // Peer trust + identity are preserved; only the message
+                        // log is cleared. `continue` consumes the key.
+                        let cleared = {
+                            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                            engine::clear_history(&db).is_ok()
+                        };
+                        hide_before = None;
+                        status = if cleared {
+                            "chat cleared".into()
+                        } else {
+                            "clear failed".into()
+                        };
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Char(c) => input.push(c),
+                        KeyCode::Backspace => {
+                            input.pop();
+                        }
+                        KeyCode::Up => {
+                            scroll = scroll.saturating_add(1);
+                        }
+                        KeyCode::Down => {
+                            scroll = scroll.saturating_sub(1);
+                        }
+                        KeyCode::Home => {
+                            // jump to top (oldest messages)
+                            scroll = 0;
+                        }
+                        KeyCode::End => {
+                            // jump to bottom (latest); the clamp in draw() caps this
+                            // to the real max, so u16::MAX safely means "newest".
+                            scroll = u16::MAX;
+                        }
+                        KeyCode::Right => {
+                            // Resend the most recent message we authored.
+                            if let Some(err) = repeat_last(state) {
+                                status = err;
+                            } else {
+                                status = String::new();
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if let Some(err) = handle_input(&me, state, &input) {
+                                status = err;
+                            } else {
+                                status = String::new();
+                            }
+                            input.clear();
+                        }
+                        KeyCode::Esc => break 'outer,
+                        _ => {}
+                    }
                 }
+                Event::Resize(_, _) => {
+                    // Terminal dimensions changed. ratatui re-queries the backend
+                    // size on every draw, so layout recomputes automatically; we
+                    // clear first to purge any glyphs left outside the new draw
+                    // area after a shrink-then-grow, then the next loop iteration
+                    // repaints at the current size.
+                    term.clear()?;
+                }
+                _ => {}
             }
         }
+        // Small yield so the loop doesn't busy-spin when no input is pending,
+        // and so the UI thread yields to the runtime's background tasks.
+        std::thread::sleep(Duration::from_millis(15));
     }
     Ok(())
 }
 
 fn handle_input(_me: &str, state: &AppState, line: &str) -> Option<String> {
-    let db = state.db.lock().unwrap();
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let msgs = engine::replay(&db).ok()?;
     if line.starts_with(':') {
         let mut parts = line[1..].splitn(3, ' ');
@@ -178,6 +280,17 @@ fn handle_input(_me: &str, state: &AppState, line: &str) -> Option<String> {
     }
 }
 
+/// Resend the most recent message authored by us. Returns an error string to
+/// show in the status bar if there's nothing to repeat (e.g. empty history).
+fn repeat_last(state: &AppState) -> Option<String> {
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let msgs = engine::replay(&db).ok()?;
+    let last_own = msgs.iter().rev().find(|m| m.author_id == state.id.device_id && !m.deleted)?;
+    match engine::send_message(&db, &state.id, &last_own.body) {
+        Ok(_) => None,
+        Err(e) => Some(format!("repeat failed: {e}")),
+    }
+}
 /// Approximate wrapped line count for a string in a width-`w` area.
 /// Good enough for monospace terminals; exotic wide glyphs are rare in chat.
 fn wrapped_lines(s: &str, w: usize) -> usize {
@@ -196,6 +309,7 @@ fn draw(
     status: &str,
     code: Option<&str>,
     scroll: &mut u16,
+    hide_before: Option<u64>,
 ) -> anyhow::Result<()> {
     let peer_count = peers.len();
     let pending_count = pend.len();
@@ -213,10 +327,14 @@ fn draw(
             .split(size);
 
         // --- header ---
+        // `*` marks unread: there are queued/outstanding messages AND we're not
+        // scrolled to the newest (so the user may have missed them).
+        let unread = pending_count > 0 && *scroll > 0;
         let title = match code {
             Some(c) => format!(" SHARE THIS CODE: {c}  (waiting for peer to join)"),
             None => format!(
-                " terminal-chat  |  you:{}  |  peers:{}  |  queued:{}  |  Ctrl-C quit",
+                " terminal-chat{}  |  you:{}  |  peers:{}  |  queued:{}  |  Ctrl-C quit",
+                if unread { " *" } else { "" },
                 short(me),
                 peer_count,
                 pending_count
@@ -227,10 +345,29 @@ fn draw(
 
         // --- chat bubbles (scrollable) ---
         let area = chunks[1];
+        // When hide_before is set, only show messages created at/after that
+        // timestamp (old history hidden, but new messages still appear live).
+        let shown: Vec<&MessageView> = match hide_before {
+            Some(t) => msgs.iter().filter(|m| m.created_at as u64 >= t).collect(),
+            None => msgs.iter().collect(),
+        };
+        if shown.is_empty() {
+            // Nothing to show in this view yet (e.g. just toggled hide, or no
+            // messages). Keep the border; show a hint instead of blank space.
+            let hint = if hide_before.is_some() {
+                "  [old messages hidden — new messages will appear here]"
+            } else {
+                "  [no messages yet]"
+            };
+            let hint_p = Paragraph::new(hint).style(Style::default().fg(Color::DarkGray));
+            let chat_block = Block::default().borders(Borders::ALL).title("chat");
+            f.render_widget(chat_block, area);
+            f.render_widget(hint_p, area);
+        } else {
         let width = area.width.saturating_sub(4) as usize; // padding inside borders
-        let mut heights: Vec<u16> = Vec::with_capacity(msgs.len());
+        let mut heights: Vec<u16> = Vec::with_capacity(shown.len());
         let mut total: u16 = 0;
-        for m in msgs {
+        for m in &shown {
             let who = if m.author_id == me {
                 "You"
             } else {
@@ -263,7 +400,7 @@ fn draw(
         }
         // render from the bottom up, honoring scroll offset
         let mut y = area.y + area.height;
-        for (i, m) in msgs.iter().enumerate().rev() {
+        for (i, m) in shown.iter().enumerate().rev() {
             let h = heights[i];
             if y <= area.y {
                 break; // scrolled above the visible region
@@ -271,7 +408,7 @@ fn draw(
             let rect = Rect {
                 x: area.x,
                 y: y.saturating_sub(h),
-                width: area.width,
+                width: width as u16,
                 height: h.min(area.height),
             };
             y = y.saturating_sub(h);
@@ -320,6 +457,7 @@ fn draw(
         // chat border/title on top of bubbles
         let chat_block = Block::default().borders(Borders::ALL).title("chat");
         f.render_widget(chat_block, area);
+        }
 
         // --- outbox ---
         let outbox: Vec<Line> = pend
@@ -345,7 +483,7 @@ fn draw(
         f.render_widget(input_block, chunks[3]);
 
         // --- persistent help bar ---
-        let help = "Ctrl-C quit  •  ↑/↓ scroll  •  :d n delete  •  :appr n / :rej n  •  :e n text";
+        let help = "Ctrl-C quit  •  ↑/↓ scroll  •  Home/End jump  •  → repeat  •  Ctrl-N code  •  Ctrl-H hide old  •  Ctrl-L clear  •  :d n / :appr n / :rej n  •  :e n text";
         let help_bar = Paragraph::new(help)
             .style(Style::default().fg(Color::DarkGray))
             .alignment(Alignment::Center);
