@@ -161,7 +161,20 @@ where
         .any(|p| p == &their.device_id)
     {
         let mut ep = state.endpoints.lock().unwrap();
-        ep.insert(their.device_id.clone(), (peer_addr.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)), their.listen_port));
+        match peer_addr.parse::<std::net::IpAddr>() {
+            Ok(ip) => {
+                ep.insert(their.device_id.clone(), (ip, their.listen_port));
+            }
+            Err(_) => {
+                // Never silently fall back to 0.0.0.0 — that would make
+                // background_sync dial an invalid address. Skip + log instead.
+                let _ = state.db.lock().unwrap().log_connection(
+                    Some(&their.device_id),
+                    "endpoint not recorded: unparseable peer address",
+                    crate::types::now(),
+                );
+            }
+        }
     }
 
     // Persist trust (first time only).

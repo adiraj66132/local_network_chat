@@ -88,24 +88,20 @@ pub struct MessageView {
     pub delete_pending: bool,
 }
 
+/// Per-peer delivery state for a message. Only `Queued` (set when a message is
+/// authored) and `Acknowledged` (set when a peer confirms receipt) are currently
+/// produced; kept minimal to avoid an unfinished state machine.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
 pub enum DeliveryState {
     Queued,
-    Sending,
-    Delivered,
     Acknowledged,
-    Synchronized,
 }
 
 impl DeliveryState {
     pub fn as_str(&self) -> &'static str {
         match self {
             DeliveryState::Queued => "Queued",
-            DeliveryState::Sending => "Sending",
-            DeliveryState::Delivered => "Delivered",
             DeliveryState::Acknowledged => "Acknowledged",
-            DeliveryState::Synchronized => "Synchronized",
         }
     }
 }
