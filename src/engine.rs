@@ -11,9 +11,11 @@ use std::collections::HashMap;
 pub fn send_message(db: &AppDb, id: &Identity, body: &str) -> anyhow::Result<MessageId> {
     let body = body.trim().to_string();
     anyhow::ensure!(!body.is_empty(), "empty message");
-    let message_id = blake3::hash(format!("{}{}{}", id.device_id, body, now()).as_bytes())
-        .to_hex()
-        .to_string();
+    let message_id = blake3::hash(
+        format!("{}{}{}{}", id.device_id, body, now(), rand::random::<u64>()).as_bytes(),
+    )
+    .to_hex()
+    .to_string();
     let created_at = now();
     let ev = EventType::MessageCreated {
         message_id: message_id.clone(),

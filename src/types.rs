@@ -7,6 +7,15 @@ pub type MessageId = String;
 pub const DEFAULT_PORT: u16 = 7742;
 pub const DELETE_TTL_SECS: i64 = 15 * 60;
 
+/// TCP/UDP port. Override with `TERMINAL_CHAT_PORT` to run two peers
+/// on one host (each with its own `XDG_DATA_HOME`).
+pub fn app_port() -> u16 {
+    std::env::var("TERMINAL_CHAT_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_PORT)
+}
+
 /// Canonical, content-addressed event. The `event_id` is derived from the
 /// payload so every peer computes the same id and deduplication is trivial.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

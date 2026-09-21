@@ -49,6 +49,15 @@ pub async fn read_frame<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R) -> anyhow
     Ok(buf)
 }
 
+/// Parse a peer address seen by `session` into (ip, port).
+/// Inbound passes bare ip ("1.2.3.4"), outbound passes "ip:port".
+pub fn parse_endpoint(peer_addr: &str, listen_port: u16) -> Option<(IpAddr, u16)> {
+    if let Ok(sa) = peer_addr.parse::<std::net::SocketAddr>() {
+        return Some((sa.ip(), sa.port()));
+    }
+    peer_addr.parse::<IpAddr>().ok().map(|ip| (ip, listen_port))
+}
+
 /// Decide whether to trust an unknown peer.
 pub fn trust_decision(
     db: &AppDb,
@@ -109,7 +118,7 @@ where
     let hello = PlainHello {
         device_id: state.id.device_id.clone(),
         pubkey: state.id.public.as_bytes().to_vec(),
-        listen_port: crate::types::DEFAULT_PORT,
+        listen_port: crate::types::app_port(),
     };
     write_frame(&mut w, &bincode::serialize(&hello)?).await?;
     let buf = read_frame(&mut r).await?;
@@ -161,11 +170,11 @@ where
         .any(|p| p == &their.device_id)
     {
         let mut ep = state.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-        match peer_addr.parse::<std::net::IpAddr>() {
-            Ok(ip) => {
-                ep.insert(their.device_id.clone(), (ip, their.listen_port));
+        match parse_endpoint(&peer_addr, their.listen_port) {
+            Some((ip, port)) => {
+                ep.insert(their.device_id.clone(), (ip, port));
             }
-            Err(_) => {
+            None => {
                 // Never silently fall back to 0.0.0.0 — that would make
                 // background_sync dial an invalid address. Skip + log instead.
                 let _ = state.db.lock().unwrap_or_else(|e| e.into_inner()).log_connection(
@@ -203,8 +212,10 @@ where
 }
 
 pub async fn listener(state: Arc<AppState>) -> anyhow::Result<()> {
-    let port = crate::types::DEFAULT_PORT;
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    let port = crate::types::app_port();
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.map_err(|e| {
+        anyhow::anyhow!("bind TCP 0.0.0.0:{port} failed: {e} (set TERMINAL_CHAT_PORT to run two peers on one host)")
+    })?;
     loop {
         let (stream, addr) = listener.accept().await?;
         let st = state.clone();
@@ -223,8 +234,10 @@ pub async fn connect_to(state: Arc<AppState>, addr: String) -> anyhow::Result<()
 
 pub async fn discovery(state: Arc<AppState>) -> anyhow::Result<()> {
     use tokio::net::UdpSocket;
-    let port = crate::types::DEFAULT_PORT;
-    let socket = UdpSocket::bind(("0.0.0.0", port)).await?;
+    let port = crate::types::app_port();
+    let socket = UdpSocket::bind(("0.0.0.0", port)).await.map_err(|e| {
+        anyhow::anyhow!("bind UDP 0.0.0.0:{port} failed: {e} (set TERMINAL_CHAT_PORT to run two peers on one host)")
+    })?;
     socket.set_broadcast(true)?;
     let beacon = bincode::serialize(&DiscoveryBeacon {
         device_id: state.id.device_id.clone(),

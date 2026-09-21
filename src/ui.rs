@@ -203,12 +203,11 @@ fn event_loop(
                         }
                         KeyCode::Home => {
                             // jump to top (oldest messages)
-                            scroll = 0;
+                            scroll = u16::MAX;
                         }
                         KeyCode::End => {
-                            // jump to bottom (latest); the clamp in draw() caps this
-                            // to the real max, so u16::MAX safely means "newest".
-                            scroll = u16::MAX;
+                            // jump to bottom (latest)
+                            scroll = 0;
                         }
                         KeyCode::Right => {
                             // Resend the most recent message we authored.
@@ -248,26 +247,41 @@ fn event_loop(
     Ok(())
 }
 
-fn handle_input(_me: &str, state: &AppState, line: &str) -> Option<String> {
+pub(crate) fn handle_input(_me: &str, state: &AppState, line: &str) -> Option<String> {
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    let msgs = engine::replay(&db).ok()?;
+    let msgs = match engine::replay(&db) {
+        Ok(m) => m,
+        Err(e) => return Some(format!("load failed: {e}")),
+    };
     if line.starts_with(':') {
         let mut parts = line[1..].splitn(3, ' ');
-        let cmd = parts.next()?;
-        let idx: usize = parts.next().and_then(|s| s.parse().ok())?;
-        let target = msgs.get(idx.wrapping_sub(1))?;
-        match cmd {
-            "d" => engine::request_delete(&db, &state.id, &target.message_id).ok()?,
-            "appr" => engine::approve_delete(&db, &state.id, &target.message_id).ok()?,
-            "rej" => engine::reject_delete(&db, &state.id, &target.message_id).ok()?,
+        let cmd = match parts.next() {
+            Some(c) if !c.is_empty() => c,
+            _ => return Some("usage: :d n | :appr n | :rej n | :e n text".into()),
+        };
+        let idx: usize = match parts.next().and_then(|s| s.parse().ok()) {
+            Some(n) => n,
+            None => return Some("invalid message number".into()),
+        };
+        let target = match msgs.get(idx.wrapping_sub(1)) {
+            Some(t) => t,
+            None => return Some("invalid message number".into()),
+        };
+        let res = match cmd {
+            "d" => engine::request_delete(&db, &state.id, &target.message_id),
+            "appr" => engine::approve_delete(&db, &state.id, &target.message_id),
+            "rej" => engine::reject_delete(&db, &state.id, &target.message_id),
             "e" => {
                 let text = parts.next().unwrap_or("");
                 if text.is_empty() {
                     return Some("usage: :e n new text".into());
                 }
-                engine::edit_message(&db, &state.id, &target.message_id, text).ok()?;
+                engine::edit_message(&db, &state.id, &target.message_id, text)
             }
             _ => return Some(format!("unknown command: {cmd}")),
+        };
+        if let Err(e) = res {
+            return Some(format!("command failed: {e}"));
         }
         None
     } else if line.trim().is_empty() {
@@ -297,6 +311,22 @@ fn wrapped_lines(s: &str, w: usize) -> usize {
     let w = w.max(1);
     let n = s.chars().count();
     n.div_ceil(w)
+}
+
+/// How many newest messages to skip to honor `scroll` lines.
+/// `heights_newest_first` is per-message heights, newest first.
+pub(crate) fn skip_newest(heights_newest_first: &[u16], scroll: u16) -> usize {
+    let mut skip = scroll;
+    let mut n = 0;
+    for &h in heights_newest_first {
+        if skip >= h {
+            skip -= h;
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    n
 }
 
 fn draw(
@@ -398,10 +428,16 @@ fn draw(
         if *scroll > max_scroll {
             *scroll = max_scroll;
         }
-        // render from the bottom up, honoring scroll offset
+        // render from the bottom up, honoring scroll offset:
+        // skip `scroll` lines worth of newest messages.
+        let heights_newest_first: Vec<u16> = heights.iter().rev().cloned().collect();
+        let skip_n = skip_newest(&heights_newest_first, *scroll);
         let mut y = area.y + area.height;
-        for (i, m) in shown.iter().enumerate().rev() {
-            let h = heights[i];
+        for (rev_idx, m) in shown.iter().rev().enumerate() {
+            if rev_idx < skip_n {
+                continue;
+            }
+            let h = heights[shown.len() - 1 - rev_idx];
             if y <= area.y {
                 break; // scrolled above the visible region
             }
@@ -494,7 +530,7 @@ fn draw(
 
 #[cfg(test)]
 mod tests {
-    use super::ymd_from_epoch;
+    use super::{skip_newest, ymd_from_epoch};
 
     #[test]
     fn date_conversion_known_epochs() {
@@ -513,6 +549,15 @@ mod tests {
         // 1900 is NOT a leap year (div-by-100 but not 400); 2000 IS.
         assert_eq!(ymd_from_epoch(951782400), (2000, 2, 29));
         // day after 2000-02-28 (2000 is leap) is 29, not 1/3
+    }
+
+    #[test]
+    fn scroll_skip_honors_offset() {
+        // newest-first heights [2,1,3]: scroll 0 skips none, 2 skips 1 msg, 3 skips 2
+        assert_eq!(skip_newest(&[2, 1, 3], 0), 0);
+        assert_eq!(skip_newest(&[2, 1, 3], 1), 0); // partial -> still show
+        assert_eq!(skip_newest(&[2, 1, 3], 2), 1);
+        assert_eq!(skip_newest(&[2, 1, 3], 3), 2);
     }
 }
 

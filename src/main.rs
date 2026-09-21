@@ -63,9 +63,30 @@ async fn main() -> anyhow::Result<()> {
         active,
     });
 
-    tokio::spawn(net::listener(state.clone()));
-    tokio::spawn(net::discovery(state.clone()));
-    tokio::spawn(net::background_sync(state.clone()));
+    tokio::spawn({
+        let s = state.clone();
+        async move {
+            if let Err(e) = net::listener(s).await {
+                eprintln!("listener: {e}");
+            }
+        }
+    });
+    tokio::spawn({
+        let s = state.clone();
+        async move {
+            if let Err(e) = net::discovery(s).await {
+                eprintln!("discovery: {e}");
+            }
+        }
+    });
+    tokio::spawn({
+        let s = state.clone();
+        async move {
+            if let Err(e) = net::background_sync(s).await {
+                eprintln!("background_sync: {e}");
+            }
+        }
+    });
 
     let ui_state = state.clone();
     tokio::task::spawn_blocking(move || ui::run(ui_state)).await??;
@@ -76,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use crate::crypto;
     use crate::engine;
-    use crate::net::{session, trust_decision, AppState, id_matches_key};
+    use crate::net::{parse_endpoint, session, trust_decision, AppState, id_matches_key};
     use crate::storage::AppDb;
     use crate::types::MessageView;
     use std::collections::{HashMap, HashSet};
@@ -251,6 +272,48 @@ mod tests {
         assert_eq!(engine::replay(&db).unwrap().len(), 0);
         // identity keys preserved across clear
         assert!(crypto::ensure_identity(&db).is_ok());
+    }
+
+    #[test]
+    fn duplicate_body_same_second_yields_two_messages() {
+        let db = temp_db();
+        let id = crypto::ensure_identity(&db).unwrap();
+        let a = engine::send_message(&db, &id, "same").unwrap();
+        let b = engine::send_message(&db, &id, "same").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(engine::replay(&db).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn parse_endpoint_handles_ip_port_and_bare_ip() {
+        // outbound session passes "ip:port", inbound passes bare ip
+        let (ip, port) = parse_endpoint("127.0.0.1:7742", 9999).unwrap();
+        assert_eq!(ip.to_string(), "127.0.0.1");
+        assert_eq!(port, 7742);
+        let (ip2, port2) = parse_endpoint("192.168.1.5", 7742).unwrap();
+        assert_eq!(ip2.to_string(), "192.168.1.5");
+        assert_eq!(port2, 7742);
+    }
+
+    #[test]
+    fn handle_input_reports_bad_index_instead_of_silently_succeeding() {
+        let s = make_state(None);
+        // no messages yet -> index 1 invalid, must return Some(error)
+        assert!(crate::ui::handle_input("me", &s, ":d 1").is_some());
+        assert!(crate::ui::handle_input("me", &s, ":d xyz").is_some());
+        assert!(crate::ui::handle_input("me", &s, ":bogus 1").is_some());
+    }
+
+    #[test]
+    fn app_port_defaults_and_overrides() {
+        // default when unset/invalid; override via env
+        std::env::remove_var("TERMINAL_CHAT_PORT");
+        assert_eq!(crate::types::app_port(), crate::types::DEFAULT_PORT);
+        std::env::set_var("TERMINAL_CHAT_PORT", "9999");
+        assert_eq!(crate::types::app_port(), 9999);
+        std::env::set_var("TERMINAL_CHAT_PORT", "bad");
+        assert_eq!(crate::types::app_port(), crate::types::DEFAULT_PORT);
+        std::env::remove_var("TERMINAL_CHAT_PORT");
     }
 }
 
